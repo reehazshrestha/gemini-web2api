@@ -2,6 +2,9 @@
 import asyncio
 import json
 import threading
+import importlib
+import tomllib
+from pathlib import Path
 import unittest
 from unittest import mock
 
@@ -118,6 +121,24 @@ class VercelTests(unittest.IsolatedAsyncioTestCase):
     async def asyncTearDown(self):
         await self.client.aclose()
         self.config.stop()
+
+    async def test_vercel_entrypoint_preserves_public_routes(self):
+        root = Path(__file__).resolve().parents[1]
+        config = tomllib.loads((root / "pyproject.toml").read_text())
+        module, name = config["tool"]["vercel"]["entrypoint"].split(":")
+        deployed_app = getattr(importlib.import_module(module), name)
+        routing = json.loads((root / "vercel.json").read_text())
+        self.assertNotIn("rewrites", routing)
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=deployed_app), base_url="http://test"
+        ) as client:
+            for path in ("/", "/v1/models", "/api/v1/models"):
+                response = await client.get(path)
+                self.assertEqual(response.status_code, 200, path)
+            with mock.patch("api.index.generate", return_value="ok"):
+                for path in ("/v1/chat/completions", "/api/v1/chat/completions"):
+                    response = await client.post(path, json=self.payload)
+                    self.assertEqual(response.status_code, 200, path)
 
     async def test_invalid_body_returns_400(self):
         for body in [[], None, {"model": None}, {"messages": "hello"}]:

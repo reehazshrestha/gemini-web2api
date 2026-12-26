@@ -3,19 +3,5 @@
     "api/index.py": {
       "maxDuration": 300
     }
-  },
-  "rewrites": [
-    {
-      "source": "/v1/:path*",
-      "destination": "/api/index"
-    },
-    {
-      "source": "/api/v1/:path*",
-      "destination": "/api/index"
-    },
-    {
-      "source": "/",
-      "destination": "/api/index"
-    }
-  ]
+  }
 }

@@ -23,3 +23,6 @@ build-backend = "setuptools.build_meta"
 
 [tool.setuptools.packages.find]
 include = ["gemini_web2api*"]
+
+[tool.vercel]
+entrypoint = "api.index:app"

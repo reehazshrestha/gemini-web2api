@@ -308,8 +308,9 @@ MIT
 
 ## Vercel reliability and configuration
 
-The FastAPI entrypoint is `api/index.py`. `vercel.json` routes `/v1/*` and
-`/api/v1/*` to it and sets a 300-second function duration. Enable Fluid compute
+The FastAPI entrypoint is `api.index:app`, explicitly configured in
+`pyproject.toml`. Vercel forwards the original request path to FastAPI; no
+rewrites are needed. `vercel.json` sets a 300-second function duration. Enable Fluid compute
 in the Vercel project settings. See [Vercel's duration documentation](https://vercel.com/docs/functions/configuring-functions/duration).
 
 Configuration is loaded on Vercel as well as locally. Set these in Vercel's
