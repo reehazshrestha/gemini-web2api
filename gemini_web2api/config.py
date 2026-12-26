@@ -7,7 +7,9 @@ DEFAULT_CONFIG = {
     "host": "0.0.0.0",
     "retry_attempts": 3,
     "retry_delay_sec": 2,
-    "request_timeout_sec": 180,
+    "request_timeout_sec": 60,
+    "total_timeout_sec": 240,
+    "cookie": None,
     "gemini_bl": "boq_assistant-bard-web-server_20260716.08_p0",
     "auth_user": None,
     "xsrf_token": None,
@@ -36,3 +38,21 @@ def find_config():
         if os.path.exists(p):
             return p
     return None
+
+
+def load_runtime_config():
+    """Load file settings and environment overrides, including on Vercel."""
+    load_config(os.environ.get("GEMINI_WEB2API_CONFIG") or find_config())
+    for key in DEFAULT_CONFIG:
+        value = os.environ.get("GEMINI_" + key.upper())
+        if value is None:
+            continue
+        default = DEFAULT_CONFIG[key]
+        if key == "api_keys":
+            value = [item.strip() for item in value.split(",") if item.strip()]
+        elif isinstance(default, bool):
+            value = value.lower() in ("1", "true", "yes")
+        elif isinstance(default, int):
+            value = int(value)
+        CONFIG[key] = value
+    return CONFIG

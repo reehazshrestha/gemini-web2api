@@ -167,7 +167,8 @@ Create `config.json` in the same directory:
   "host": "0.0.0.0",
   "retry_attempts": 3,
   "retry_delay_sec": 2,
-  "request_timeout_sec": 180,
+  "request_timeout_sec": 60,
+  "total_timeout_sec": 240,
   "gemini_bl": "boq_assistant-bard-web-server_20260716.08_p0",
   "auth_user": null,
   "xsrf_token": null,
@@ -303,3 +304,51 @@ MIT
 
 [![GenericAgent](https://img.shields.io/badge/Agent_Framework-GenericAgent-orange?style=for-the-badge&logo=github)](https://github.com/lsdefine/GenericAgent)
 [![LinuxDo](https://img.shields.io/badge/社区-LinuxDo-blue?style=for-the-badge)](https://linux.do/)
+
+
+## Vercel reliability and configuration
+
+The FastAPI entrypoint is `api/index.py`. `vercel.json` routes `/v1/*` and
+`/api/v1/*` to it and sets a 300-second function duration. Enable Fluid compute
+in the Vercel project settings. See [Vercel's duration documentation](https://vercel.com/docs/functions/configuring-functions/duration).
+
+Configuration is loaded on Vercel as well as locally. Set these in Vercel's
+**Settings → Environment Variables**, then redeploy:
+
+| Variable | Purpose |
+| --- | --- |
+| `GEMINI_API_KEYS` | Comma-separated client API keys; empty means public access |
+| `GEMINI_COOKIE` | Raw cookie header from your own Gemini session |
+| `GEMINI_XSRF_TOKEN` | Current session XSRF token when required |
+| `GEMINI_AUTH_USER` | Account index matching `/u/<index>/` |
+| `GEMINI_GEMINI_BL` | Gemini Web build identifier, if the upstream protocol changes |
+| `GEMINI_REQUEST_TIMEOUT_SEC` | Socket inactivity timeout per attempt, default 60 |
+| `GEMINI_TOTAL_TIMEOUT_SEC` | Generation retry/read budget, default 240 |
+| `GEMINI_RETRY_ATTEMPTS` | Maximum attempts including the first, default 3 |
+| `GEMINI_DEFAULT_MODEL` | Default model alias |
+
+Every config key supports a `GEMINI_` prefix and uppercase name. Alternatively,
+set `GEMINI_WEB2API_CONFIG` to a JSON configuration path. Environment settings
+override the file. Never commit session cookies or API keys.
+
+Use `"stream": true` for incremental text delivery. Tool calls are buffered until
+complete so clients receive structured `tool_calls` rather than partial tool JSON.
+Images are uploaded before generation. Upload time is separate from the generation
+budget; allow additional function time for image requests. The generation budget
+is checked between reads and retries; an in-flight socket read can take up to its
+inactivity timeout. For tighter hosting limits, reduce both timeout settings.
+
+Transient network failures, HTTP 408/429 and selected 5xx errors retry with backoff.
+Empty replies retry and then return an error. Authentication/protocol errors fail
+immediately so expired cookies can be fixed. Once text has streamed, a failure is
+reported without retrying or mixing two generated answers. If upstream revises
+already emitted text, retry with `"stream": false` to receive its final snapshot.
+
+The bridge preserves Gemini's output more reliably; it cannot guarantee factual
+accuracy or verify the exact underlying model behind Gemini Web's routing modes.
+An expired session, rate limit or upstream protocol change still requires renewed
+credentials or a protocol update. Local checks use mocked upstream responses:
+
+```bash
+python -m unittest discover -v
+```

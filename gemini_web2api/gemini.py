@@ -8,6 +8,8 @@ import urllib.parse
 import ssl
 import os
 import hashlib
+import threading
+import random
 
 try:
     import httpx
@@ -18,8 +20,9 @@ except ImportError:
 from .config import CONFIG
 
 _ssl_ctx = None
-_cookie_cache = {"str": "", "sapisid": None, "mtime": 0}
+_cookie_cache = {"str": "", "sapisid": None, "mtime": 0, "path": None}
 _httpx_client = None
+_client_lock = threading.Lock()
 
 
 def log(msg: str):
@@ -39,20 +42,28 @@ def _get_ssl_ctx():
 def _get_httpx_client():
     global _httpx_client
     if _httpx_client is None and HAS_HTTPX:
-        proxy = CONFIG.get("proxy")
-        transport = httpx.HTTPTransport(proxy=proxy) if proxy else None
-        _httpx_client = httpx.Client(transport=transport, timeout=CONFIG["request_timeout_sec"], verify=True)
+        with _client_lock:
+            if _httpx_client is None:
+                _httpx_client = httpx.Client(
+                    proxy=CONFIG.get("proxy"), follow_redirects=True,
+                    timeout=httpx.Timeout(CONFIG["request_timeout_sec"], connect=10, pool=10),
+                    limits=httpx.Limits(max_connections=50, max_keepalive_connections=20),
+                )
     return _httpx_client
 
 
 def load_cookie() -> tuple:
     """Load cookie from file with mtime-based caching."""
+    if CONFIG.get("cookie"):
+        cookie_str = CONFIG["cookie"].strip()
+        pairs = dict(p.strip().split("=", 1) for p in cookie_str.split(";") if "=" in p)
+        return cookie_str, pairs.get("SAPISID") or pairs.get("__Secure-3PAPISID")
     cookie_file = CONFIG.get("cookie_file")
     if not cookie_file or not os.path.exists(cookie_file):
         return "", None
     try:
-        mtime = os.path.getmtime(cookie_file)
-        if mtime == _cookie_cache["mtime"] and _cookie_cache["str"]:
+        mtime = os.stat(cookie_file).st_mtime_ns
+        if cookie_file == _cookie_cache["path"] and mtime == _cookie_cache["mtime"] and _cookie_cache["str"]:
             return _cookie_cache["str"], _cookie_cache["sapisid"]
         with open(cookie_file, "r") as f:
             content = f.read().strip()
@@ -62,13 +73,13 @@ def load_cookie() -> tuple:
             sapisid = data.get("sapisid", "")
         else:
             cookie_str = content
-            pairs = dict(p.split("=", 1) for p in cookie_str.split("; ") if "=" in p)
+            pairs = dict(p.strip().split("=", 1) for p in cookie_str.split(";") if "=" in p)
             sapisid = pairs.get("SAPISID", "")
-        _cookie_cache.update({"str": cookie_str, "sapisid": sapisid or None, "mtime": mtime})
+        _cookie_cache.update({"str": cookie_str, "sapisid": sapisid or None, "mtime": mtime, "path": cookie_file})
         return cookie_str, sapisid if sapisid else None
     except Exception as e:
         log(f"Cookie load error: {e}")
-        return _cookie_cache["str"], _cookie_cache["sapisid"]
+        return "", None
 
 
 def make_sapisidhash(sapisid: str) -> str:
@@ -170,115 +181,140 @@ def clean_text(text: str, strip: bool = True) -> str:
     return text.strip() if strip else text
 
 
+class EmptyResponseError(RuntimeError):
+    """Upstream returned no usable answer (often an expired session)."""
+
+
 def _extract_texts_from_line(line: str) -> list:
-    """Parse a single wrb.fr line and return list of text strings found."""
-    if '"wrb.fr"' not in line or len(line) < 200:
+    """Read every RPC envelope, selecting the first candidate's text parts."""
+    if '"wrb.fr"' not in line:
         return []
     try:
-        arr = json.loads(line)
-        inner_str = arr[0][2]
-        if not inner_str or len(inner_str) < 50:
-            return []
-        inner = json.loads(inner_str)
-        if not (isinstance(inner, list) and len(inner) > 4 and inner[4]):
-            return []
-        texts = []
-        for part in inner[4]:
-            if isinstance(part, list) and len(part) > 1 and part[1] and isinstance(part[1], list):
-                for t in part[1]:
-                    if isinstance(t, str) and t:
-                        texts.append(t)
-        return texts
-    except (json.JSONDecodeError, IndexError, TypeError):
+        rows = json.loads(line)
+    except (json.JSONDecodeError, TypeError):
         return []
+    if not isinstance(rows, list):
+        return []
+    texts = []
+    for row in rows:
+        try:
+            if not isinstance(row, list) or row[0] != "wrb.fr" or not row[2]:
+                continue
+            inner = json.loads(row[2])
+            candidate = inner[4][0]
+            parts = candidate[1]
+            if isinstance(parts, list):
+                text = "".join(t for t in parts if isinstance(t, str))
+                if text:
+                    texts.append(text)
+        except (json.JSONDecodeError, IndexError, KeyError, TypeError):
+            continue
+    return texts
 
 
-def extract_response_text(raw: str) -> str:
-    """Parse full response to get final text."""
+def _check_upstream_error(raw: str):
     bard_err = re.search(r'BardErrorInfo\s*\[(\d+)\]', raw)
     if bard_err:
         raise RuntimeError(f"Gemini upstream rejected request: BardErrorInfo [{bard_err.group(1)}]")
+
+
+def extract_response_text(raw: str) -> str:
+    """Use the latest snapshot; a final correction can be shorter than a draft."""
+    _check_upstream_error(raw)
     last_text = ""
-    for line in raw.split("\n"):
-        for t in _extract_texts_from_line(line):
-            if len(t) > len(last_text):
-                last_text = t
-    return clean_text(last_text)
+    for line in raw.splitlines():
+        for text in _extract_texts_from_line(line):
+            last_text = text
+    result = clean_text(last_text)
+    if not result:
+        raise EmptyResponseError("Gemini returned an empty response; check session cookies and upstream availability")
+    return result
+
+
+def _retryable(error: Exception) -> bool:
+    if isinstance(error, httpx.HTTPStatusError):
+        return error.response.status_code in (408, 429, 500, 502, 503, 504)
+    return isinstance(error, (httpx.TransportError, EmptyResponseError))
+
+
+def _retry_delay(error: Exception, attempt: int) -> float:
+    if isinstance(error, httpx.HTTPStatusError):
+        try:
+            return min(30, max(0, float(error.response.headers["retry-after"])))
+        except (KeyError, ValueError):
+            pass
+    return min(10, CONFIG["retry_delay_sec"] * 2 ** attempt) + random.uniform(0, 0.25)
+
+
+def _response_snapshots(prompt, model_id, think_mode, file_refs, extra_fields, deadline):
+    """Read one attempt using pooled connections and bounded socket waits."""
+    client = _get_httpx_client()
+    if client is None:
+        raise RuntimeError("httpx is required; install the project dependencies")
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise TimeoutError("Gemini request time budget exhausted")
+    timeout = httpx.Timeout(min(CONFIG["request_timeout_sec"], remaining),
+                            connect=min(10, remaining), pool=min(10, remaining))
+    with client.stream(
+        "POST", _get_url(),
+        content=_build_payload(prompt, model_id, think_mode, file_refs, extra_fields),
+        headers=_build_headers(), timeout=timeout,
+    ) as resp:
+        resp.raise_for_status()
+        # iter_lines handles split UTF-8, chunk boundaries and the final line
+        # without a trailing newline. Keep a small tail for split error frames.
+        tail = ""
+        for line in resp.iter_lines():
+            if time.monotonic() >= deadline:
+                raise TimeoutError("Gemini request time budget exhausted")
+            tail = (tail + line)[-4096:]
+            _check_upstream_error(tail)
+            yield from _extract_texts_from_line(line)
+
+
+def _generate_snapshots(prompt, model_id, think_mode, file_refs=None, extra_fields=None, *, streaming=False):
+    deadline = time.monotonic() + CONFIG["total_timeout_sec"]
+    attempts = max(1, CONFIG["retry_attempts"])
+    for attempt in range(attempts):
+        received = False
+        try:
+            for snapshot in _response_snapshots(prompt, model_id, think_mode, file_refs, extra_fields, deadline):
+                if clean_text(snapshot):
+                    received = True
+                    yield snapshot
+            if not received:
+                raise EmptyResponseError("Gemini returned an empty response; check session cookies and upstream availability")
+            return
+        except Exception as error:
+            # Never replay a partially delivered stream as a new answer.
+            if (streaming and received) or not _retryable(error) or attempt + 1 >= attempts:
+                raise
+            delay = _retry_delay(error, attempt)
+            if time.monotonic() + delay >= deadline:
+                raise TimeoutError("Gemini request time budget exhausted") from error
+            log(f"Retry {attempt + 1}/{attempts} ({type(error).__name__})")
+            time.sleep(delay)
 
 
 def generate(prompt: str, model_id: int, think_mode: int, file_refs: list = None, extra_fields: dict = None) -> str:
-    """Non-streaming generation with retry."""
-    body = _build_payload(prompt, model_id, think_mode, file_refs, extra_fields).encode()
-    url = _get_url()
-    headers = _build_headers()
-    ctx = _get_ssl_ctx()
-    proxy = CONFIG.get("proxy")
-
-    last_err = None
-    for attempt in range(CONFIG["retry_attempts"]):
-        try:
-            req = urllib.request.Request(url, data=body, headers=headers, method="POST")
-            if proxy:
-                opener = urllib.request.build_opener(
-                    urllib.request.ProxyHandler({"http": proxy, "https": proxy}),
-                    urllib.request.HTTPSHandler(context=ctx)
-                )
-                resp = opener.open(req, timeout=CONFIG["request_timeout_sec"])
-            else:
-                resp = urllib.request.urlopen(req, context=ctx, timeout=CONFIG["request_timeout_sec"])
-            raw = resp.read().decode("utf-8", errors="replace")
-            return extract_response_text(raw)
-        except Exception as e:
-            last_err = e
-            if attempt < CONFIG["retry_attempts"] - 1:
-                log(f"Retry {attempt+1}/{CONFIG['retry_attempts']}: {e}")
-                time.sleep(CONFIG["retry_delay_sec"])
-    raise last_err
+    """Return the final snapshot, retrying only transient failures."""
+    last = ""
+    for snapshot in _generate_snapshots(prompt, model_id, think_mode, file_refs, extra_fields):
+        last = snapshot
+    return clean_text(last)
 
 
 def generate_stream(prompt: str, model_id: int, think_mode: int, file_refs: list = None, extra_fields: dict = None):
-    """Streaming generation via httpx with retry on connection failure."""
-    if not HAS_HTTPX:
-        text = generate(prompt, model_id, think_mode, file_refs, extra_fields)
-        if text:
-            yield text
-        return
-
-    body = _build_payload(prompt, model_id, think_mode, file_refs, extra_fields)
-    url = _get_url()
-    headers = _build_headers()
-    client = _get_httpx_client()
-
-    last_err = None
-    emitted_raw_text = ""
-    for attempt in range(CONFIG["retry_attempts"]):
-        try:
-            with client.stream("POST", url, content=body, headers=headers) as resp:
-                resp.raise_for_status()
-                buf = ""
-                for chunk in resp.iter_text():
-                    buf += chunk
-                    if "BardErrorInfo" in buf:
-                        bard_err = re.search(r'BardErrorInfo\s*\[(\d+)\]', buf)
-                        if bard_err:
-                            raise RuntimeError(
-                                f"Gemini upstream rejected request: BardErrorInfo [{bard_err.group(1)}]"
-                            )
-                    while "\n" in buf:
-                        line, buf = buf.split("\n", 1)
-                        for t in _extract_texts_from_line(line):
-                            if t == emitted_raw_text or emitted_raw_text.startswith(t):
-                                continue
-                            if not t.startswith(emitted_raw_text):
-                                raise RuntimeError("Gemini stream content changed during retry")
-                            delta = clean_text(t[len(emitted_raw_text):], strip=False)
-                            emitted_raw_text = t
-                            if delta:
-                                yield delta
-            return
-        except Exception as e:
-            last_err = e
-            if attempt < CONFIG["retry_attempts"] - 1:
-                log(f"Stream retry {attempt+1}/{CONFIG['retry_attempts']}: {e}")
-                time.sleep(CONFIG["retry_delay_sec"])
-    raise last_err
+    """Emit cumulative snapshot deltas without replaying failed answers."""
+    emitted = ""
+    for snapshot in _generate_snapshots(prompt, model_id, think_mode, file_refs, extra_fields, streaming=True):
+        text = clean_text(snapshot, strip=False)
+        if text == emitted:
+            continue
+        if not text.startswith(emitted):
+            raise RuntimeError("Gemini revised previously streamed content; retry with stream=false")
+        delta = text[len(emitted):]
+        emitted = text
+        if delta:
+            yield delta

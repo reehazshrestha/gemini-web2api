@@ -4,13 +4,16 @@ import uuid
 
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse, StreamingResponse
+from starlette.concurrency import run_in_threadpool
 
-from gemini_web2api.config import CONFIG
+from gemini_web2api.config import CONFIG, load_runtime_config
 from gemini_web2api.models import MODELS, resolve_model
 from gemini_web2api.gemini import generate, generate_stream
-from gemini_web2api.tools import messages_to_prompt
+from gemini_web2api.tools import messages_to_prompt, parse_tool_calls
+from gemini_web2api.server import _upload_images
 
 
+load_runtime_config()
 app = FastAPI()
 
 
@@ -85,6 +88,11 @@ async def chat_completions(request: Request):
             status_code=400,
         )
 
+    if not isinstance(body, dict):
+        return JSONResponse({"error": {"message": "JSON body must be an object"}}, status_code=400)
+    if "model" in body and not isinstance(body["model"], str):
+        return JSONResponse({"error": {"message": "model must be a string"}}, status_code=400)
+
     model_name = body.get(
         "model",
         CONFIG.get("default_model", "gemini-3.6-flash"),
@@ -109,7 +117,7 @@ async def chat_completions(request: Request):
 
     messages = body.get("messages", [])
 
-    if not messages:
+    if not isinstance(messages, list) or not messages or not all(isinstance(m, dict) for m in messages):
         return JSONResponse(
             {"error": {"message": "messages is required"}},
             status_code=400,
@@ -119,6 +127,7 @@ async def chat_completions(request: Request):
         prompt, images = messages_to_prompt(
             messages,
             body.get("tools"),
+            body.get("tool_choice", "auto"),
         )
     except Exception as e:
         return JSONResponse(
@@ -136,7 +145,27 @@ async def chat_completions(request: Request):
             status_code=400,
         )
 
+    try:
+        file_refs = await run_in_threadpool(_upload_images, images)
+    except Exception as error:
+        return JSONResponse({"error": {"message": f"image processing failed: {error}"}}, status_code=502)
+
+    tools = body.get("tools")
+    tool_choice = body.get("tool_choice", "auto")
     stream = body.get("stream", False)
+    buffered_message = None
+    finish_reason = "stop"
+    if tools and tool_choice != "none":
+        try:
+            text = await run_in_threadpool(generate, prompt, model_id, think_mode, file_refs, extra_fields)
+            text, tool_calls = parse_tool_calls(text)
+            buffered_message = {"role": "assistant", "content": text or None}
+            if tool_calls:
+                buffered_message["tool_calls"] = tool_calls
+                finish_reason = "tool_calls"
+        except Exception as error:
+            return JSONResponse({"error": {"message": f"upstream error: {error}"}}, status_code=502)
+
 
     # ---------------------------------------------------------
     # STREAMING
@@ -165,11 +194,20 @@ async def chat_completions(request: Request):
             yield f"data: {json.dumps(first)}\n\n"
 
             try:
+                if buffered_message is not None:
+                    chunk = {
+                        "id": completion_id, "object": "chat.completion.chunk",
+                        "created": int(time.time()), "model": model_name,
+                        "choices": [{"index": 0, "delta": buffered_message, "finish_reason": finish_reason}],
+                    }
+                    yield f"data: {json.dumps(chunk, ensure_ascii=False)}\n\n"
+                    yield "data: [DONE]\n\n"
+                    return
                 for delta in generate_stream(
                     prompt,
                     model_id,
                     think_mode,
-                    file_refs=images,
+                    file_refs=file_refs,
                     extra_fields=extra_fields,
                 ):
                     chunk = {
@@ -241,11 +279,11 @@ async def chat_completions(request: Request):
     # NON-STREAMING
     # ---------------------------------------------------------
     try:
-        text = generate(
-            prompt,
+        text = buffered_message["content"] if buffered_message is not None else await run_in_threadpool(
+            generate, prompt,
             model_id,
             think_mode,
-            file_refs=images,
+            file_refs=file_refs,
             extra_fields=extra_fields,
         )
 
@@ -270,10 +308,9 @@ async def chat_completions(request: Request):
             {
                 "index": 0,
                 "message": {
-                    "role": "assistant",
-                    "content": text,
+                    **(buffered_message or {"role": "assistant", "content": text}),
                 },
-                "finish_reason": "stop",
+                "finish_reason": finish_reason,
             }
         ],
         "usage": {

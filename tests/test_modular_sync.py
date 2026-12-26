@@ -220,6 +220,17 @@ class StreamingEndpointTests(unittest.TestCase):
         self.assertEqual(chunks[2]["choices"][0]["delta"], {"content": "lo"})
         self.assertTrue(body.endswith("data: [DONE]\n\n"))
 
+    @mock.patch("gemini_web2api.server.generate_stream", side_effect=RuntimeError("upstream failed"))
+    def test_chat_stream_failure_reports_error(self, _generate_stream):
+        status, _, body = self.post_json(
+            "/v1/chat/completions",
+            {"messages": [{"role": "user", "content": "hello"}], "stream": True},
+        )
+        self.assertEqual(status, 200)
+        self.assertIn('"error": {"message": "upstream failed"}', body)
+        self.assertNotIn('"finish_reason": "stop"', body)
+        self.assertTrue(body.endswith("data: [DONE]\n\n"))
+
     @mock.patch("gemini_web2api.server.generate", return_value="chunked ok")
     def test_chat_accepts_chunked_body(self, _generate):
         status, _, body = self.post_chunked_json(

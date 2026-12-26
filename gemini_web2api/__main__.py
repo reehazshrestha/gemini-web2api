@@ -2,7 +2,7 @@
 import argparse
 import os
 
-from .config import CONFIG, load_config, find_config
+from .config import CONFIG, load_config, find_config, load_runtime_config
 from .models import MODELS
 from .gemini import HAS_HTTPX
 from .server import GeminiHandler, ThreadedServer
@@ -18,9 +18,9 @@ def main():
     parser.add_argument("--version", action="version", version=f"gemini-web2api {__version__}")
     args = parser.parse_args()
 
-    config_path = args.config or os.environ.get("GEMINI_WEB2API_CONFIG") or find_config()
-    if config_path:
-        load_config(config_path)
+    if args.config:
+        os.environ["GEMINI_WEB2API_CONFIG"] = args.config
+    load_runtime_config()
 
     if args.port:
         CONFIG["port"] = args.port
